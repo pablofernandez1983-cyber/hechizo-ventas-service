@@ -834,7 +834,8 @@ def _situacion(f):
 
 @app.route("/ventas/estados/<int:orden_id>/revisado", methods=["POST"])
 def ventas_estado_revisado(orden_id):
-    """Marca (o desmarca) un caso atípico como ya revisado. body: {revisado, situacion, numero, nota}"""
+    """Marca un caso atípico como revisado (sigue en la lista, en verde) o quitado (sale de la lista),
+    o lo desmarca. body: {revisado, accion: revisado|quitado, situacion, numero, nota}"""
     b = request.get_json(silent=True) or {}
     conn = None
     try:
@@ -844,11 +845,13 @@ def ventas_estado_revisado(orden_id):
                 sit = str(b.get("situacion") or "")[:80]
                 if not sit:
                     return jsonify({"ok": False, "error": "falta situacion"}), 400
-                cur.execute("""INSERT INTO pedidos_revisados (orden_id, numero, situacion, nota, revisado_en)
-                               VALUES (%s, %s, %s, %s, now())
+                acc = "quitado" if b.get("accion") == "quitado" else "revisado"
+                cur.execute("""INSERT INTO pedidos_revisados (orden_id, numero, situacion, nota, revisado_en, accion)
+                               VALUES (%s, %s, %s, %s, now(), %s)
                                ON CONFLICT (orden_id) DO UPDATE SET situacion = excluded.situacion,
-                                 nota = excluded.nota, numero = excluded.numero, revisado_en = now()""",
-                            (orden_id, b.get("numero"), sit, (str(b.get("nota") or "").strip()[:300] or None)))
+                                 nota = coalesce(excluded.nota, pedidos_revisados.nota), numero = excluded.numero,
+                                 revisado_en = now(), accion = excluded.accion""",
+                            (orden_id, b.get("numero"), sit, (str(b.get("nota") or "").strip()[:300] or None), acc))
             else:
                 cur.execute("DELETE FROM pedidos_revisados WHERE orden_id = %s", (orden_id,))
     except Exception as e:
@@ -912,10 +915,10 @@ def ventas_estados():
                 cur.execute("SELECT valor FROM envios_config WHERE clave = 'ultima_revision'")
                 fila = cur.fetchone()
                 revision = fila[0] if fila else None
-                cur.execute("SELECT orden_id, situacion, nota, revisado_en FROM pedidos_revisados WHERE orden_id = ANY(%s)",
+                cur.execute("SELECT orden_id, situacion, nota, revisado_en, accion FROM pedidos_revisados WHERE orden_id = ANY(%s)",
                             ([int(o["id"]) for o in orders],))
-                for oid, sit, nota, en in cur.fetchall():
-                    revisados[oid] = {"situacion": sit, "nota": nota, "en": en.isoformat() if en else None}
+                for oid, sit, nota, en, acc in cur.fetchall():
+                    revisados[oid] = {"situacion": sit, "nota": nota, "en": en.isoformat() if en else None, "accion": acc}
         except Exception as e:
             print(f"[WARN] envios_seguimiento: {e}")
         finally:
