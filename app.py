@@ -737,6 +737,115 @@ def pedido_por_numero(numero):
     return jsonify({"ok": True, "pedido": fila})
 
 
+# ─── Estado de entrega de los pedidos (Resultados → tocar "Ventas del mes") ───
+# TN guarda la preparación en shipping_status (unpacked → unshipped → shipped → delivered) y el
+# detalle en fulfillments[].status (UNPACKED, PACKED, READY_FOR_PICKUP, DISPATCHED, DELIVERED);
+# "con etiqueta" = el fulfillment ya tiene código de seguimiento. Para lo despachado por Correo /
+# Andreani se suma lo que leyó la revisión diaria (tabla envios_seguimiento, del reporte).
+CAMPOS_ESTADOS = ("id,number,status,payment_status,shipping_status,shipping_pickup_type,shipping_option,"
+                  "shipping_tracking_number,created_at,paid_at,shipped_at,total,contact_name,fulfillments")
+
+def _fila_estado(o, seg):
+    fs = o.get("fulfillments") or []
+    st = (fs[0].get("status") if fs else None) or ""
+    trk = str(o.get("shipping_tracking_number") or "") or next(
+        ((f.get("tracking_info") or {}).get("code") or "" for f in fs if (f.get("tracking_info") or {}).get("code")), "")
+    opcion = str(o.get("shipping_option") or "")
+    if "showroom" in opcion.lower() or "devoto" in opcion.lower():
+        entrega = "devoto"
+    elif o.get("shipping_pickup_type") == "pickup":
+        entrega = "sucursal"           # punto de retiro del Correo / Andreani
+    else:
+        entrega = "domicilio"
+    ss = o.get("shipping_status")
+    if ss == "delivered" or st == "DELIVERED":
+        estado = "entregado"
+    elif ss == "shipped" or st == "DISPATCHED":
+        estado = "enviado"
+    elif st == "READY_FOR_PICKUP" or (ss == "unshipped" and entrega == "devoto"):
+        estado = "para_retirar"
+    elif ss == "unshipped" or st == "PACKED":
+        estado = "con_etiqueta" if trk else "sin_etiqueta"
+    else:
+        estado = "sin_empaquetar"
+    s = seg.get(int(o["id"])) or {}
+    if estado == "enviado" and s.get("estado") == "retirado":
+        estado = "entregado"           # el Correo ya lo entregó aunque TN no se enteró
+    return {
+        "id": o["id"], "numero": o.get("number"), "nombre": (o.get("contact_name") or "").strip(),
+        "total": safe_float(o.get("total")), "creado": o.get("created_at"),
+        "pagado": o.get("paid_at") or o.get("created_at"), "enviado_at": o.get("shipped_at"),
+        "entrega": entrega, "opcion": opcion, "estado": estado,
+        "carrier": "correo" if trk.startswith("1978") else "andreani" if trk.startswith("36000") else (None if not trk else "otro"),
+        "tracking": trk or None,
+        "seguimiento": s.get("estado"), "ultimo_evento": s.get("ultimo_evento"),
+        "ultimo_evento_at": s.get("ultimo_evento_at"), "limite_retiro": s.get("limite_retiro"),
+    }
+
+@app.route("/ventas/estados")
+def ventas_estados():
+    """Pedidos pagados desde el 1º del mes pedido (?mes=YYYY-MM, por defecto el actual) o de los
+    últimos 90 días, lo que sea antes, con su estado de entrega. La app arma el resumen del mes
+    y la lista de lo que todavía no se entregó (de cualquier mes de la ventana)."""
+    if not STORE_ID or not ACCESS_TOKEN:
+        return jsonify({"ok": False, "error": "Credenciales TN no configuradas"}), 500
+    ahora = datetime.now(TZ_AR)
+    mes = request.args.get("mes") or ahora.strftime("%Y-%m")
+    if not re.fullmatch(r"\d{4}-\d{2}", mes):
+        return jsonify({"ok": False, "error": "mes inválido"}), 400
+    ini_mes = datetime(int(mes[:4]), int(mes[5:]), 1, tzinfo=TZ_AR)
+    desde = min(ini_mes, (ahora - timedelta(days=90)).replace(hour=0, minute=0, second=0, microsecond=0))
+    from concurrent.futures import ThreadPoolExecutor
+    params = {"payment_status": "paid", "created_at_min": desde.strftime("%Y-%m-%dT%H:%M:%S-03:00"),
+              "fields": CAMPOS_ESTADOS}
+    def _pagina(n):
+        try:
+            r = requests.get(f"{BASE_URL}/orders", headers=TN_HEADERS,
+                             params={**params, "page": n, "per_page": 200}, timeout=30)
+            if r.status_code == 404:
+                return []
+            r.raise_for_status()
+            return r.json()
+        except Exception as e:
+            print(f"[ERROR] TN estados página {n}: {e}")
+            return None
+    orders, pag = [], 1
+    while True:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            paginas = list(ex.map(_pagina, range(pag, pag + 4)))
+        if any(p is None for p in paginas):
+            return jsonify({"ok": False, "error": "Error al conectar con TiendaNube"}), 502
+        for p in paginas:
+            orders.extend(p)
+        if len(paginas[-1]) < 200:
+            break
+        pag += 4
+    orders = [o for o in orders if o.get("status") != "cancelled"]
+    seg, revision = {}, None
+    if DATABASE_URL and orders:
+        conn = None
+        try:
+            conn = _db()
+            with conn.cursor() as cur:
+                cur.execute("""SELECT order_id, estado, ultimo_evento, ultimo_evento_at, limite_retiro
+                               FROM envios_seguimiento WHERE order_id = ANY(%s)""", ([int(o["id"]) for o in orders],))
+                for oid, est, ev, ev_at, lim in cur.fetchall():
+                    seg[oid] = {"estado": est, "ultimo_evento": ev,
+                                "ultimo_evento_at": ev_at.isoformat() if ev_at else None,
+                                "limite_retiro": lim.isoformat() if lim else None}
+                cur.execute("SELECT valor FROM envios_config WHERE clave = 'ultima_revision'")
+                fila = cur.fetchone()
+                revision = fila[0] if fila else None
+        except Exception as e:
+            print(f"[WARN] envios_seguimiento: {e}")
+        finally:
+            if conn: conn.close()
+    lista = [_fila_estado(o, seg) for o in orders]
+    return jsonify({"ok": True, "mes": mes, "desde": desde.strftime("%Y-%m-%d"),
+                    "actualizadoEn": ahora.strftime("%Y-%m-%dT%H:%M:%S-03:00"),
+                    "ultima_revision_correo": revision, "pedidos": lista})
+
+
 @app.route("/ping")
 def ping():
     return jsonify({"ok": True, "msg": "Hechizo ventas service v3 running"})
