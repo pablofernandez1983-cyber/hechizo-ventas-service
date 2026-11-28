@@ -782,10 +782,54 @@ def _fila_estado(o, seg):
         "ultimo_evento_at": s.get("ultimo_evento_at"), "limite_retiro": s.get("limite_retiro"),
     }
 
+# Seguimiento del Correo en el momento, para los despachados que la revisión diaria (solo 30 días)
+# no tiene: TN a veces nunca pasa a "delivered" aunque el paquete llegó. Cache 6 h por tracking.
+CORREO_URL = "https://www.correoargentino.com.ar/sites/all/modules/custom/ca_forms/api/wsFacade.php"
+RX_CORREO = re.compile(r'Fecha:">(.*?)</td><td data-title="Planta:">(.*?)</td>'
+                       r'<td data-title="Historia:">(.*?)</td><td data-title="Estado:">(.*?)</td>', re.S)
+_correo_cache = {}
+
+def _correo_estado(tracking):
+    hit = _correo_cache.get(tracking)
+    if hit and time.time() - hit[0] < 6 * 3600:
+        return hit[1]
+    try:
+        r = requests.post(CORREO_URL, data={"action": "ecommerce", "id": tracking},
+                          headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+        r.raise_for_status()
+        filas = RX_CORREO.findall(r.content.decode("utf-8-sig", "replace"))
+    except Exception as e:
+        print(f"[WARN] Correo {tracking}: {e}")
+        return None
+    ev = []
+    for f, _planta, hist, est in filas:
+        try:
+            dt = datetime.strptime(f.strip(), "%d-%m-%Y %H:%M").replace(tzinfo=TZ_AR)
+        except ValueError:
+            continue
+        ev.append((dt, hist.strip(), est.strip().upper()))
+    ev.sort(key=lambda e: e[0])
+    ests = [e[2] for e in ev]
+    if any(e in ("ENTREGADO", "ENTREGA EN SUCURSAL") for e in ests):
+        estado = "retirado"
+    elif any(e.startswith("RETORNAND") or e.startswith("PLAZO VENCIDO") for e in ests):
+        estado = "devuelto"
+    elif "EN ESPERA EN SUCURSAL" in ests:
+        estado = "en_sucursal"
+    elif any(e.startswith("DOMICILIO CERRADO") for e in ests):
+        estado = "domicilio_cerrado"
+    else:
+        estado = "en_camino"
+    res = {"estado": estado,
+           "ultimo_evento": ((ev[-1][2] or ev[-1][1]).capitalize() if ev else None),
+           "ultimo_evento_at": ev[-1][0].isoformat() if ev else None, "limite_retiro": None}
+    _correo_cache[tracking] = (time.time(), res)
+    return res
+
 @app.route("/ventas/estados")
 def ventas_estados():
     """Pedidos pagados desde el 1º del mes pedido (?mes=YYYY-MM, por defecto el actual) o de los
-    últimos 90 días, lo que sea antes, con su estado de entrega. La app arma el resumen del mes
+    últimos 60 días, lo que sea antes, con su estado de entrega. La app arma el resumen del mes
     y la lista de lo que todavía no se entregó (de cualquier mes de la ventana)."""
     if not STORE_ID or not ACCESS_TOKEN:
         return jsonify({"ok": False, "error": "Credenciales TN no configuradas"}), 500
@@ -794,7 +838,7 @@ def ventas_estados():
     if not re.fullmatch(r"\d{4}-\d{2}", mes):
         return jsonify({"ok": False, "error": "mes inválido"}), 400
     ini_mes = datetime(int(mes[:4]), int(mes[5:]), 1, tzinfo=TZ_AR)
-    desde = min(ini_mes, (ahora - timedelta(days=90)).replace(hour=0, minute=0, second=0, microsecond=0))
+    desde = min(ini_mes, (ahora - timedelta(days=60)).replace(hour=0, minute=0, second=0, microsecond=0))
     from concurrent.futures import ThreadPoolExecutor
     params = {"payment_status": "paid", "created_at_min": desde.strftime("%Y-%m-%dT%H:%M:%S-03:00"),
               "fields": CAMPOS_ESTADOS}
@@ -840,6 +884,14 @@ def ventas_estados():
             print(f"[WARN] envios_seguimiento: {e}")
         finally:
             if conn: conn.close()
+    # Despachados por Correo que la revisión diaria no conoce: preguntarle al Correo ahora
+    faltan = [o for o in orders if int(o["id"]) not in seg and o.get("shipping_status") == "shipped"
+              and str(o.get("shipping_tracking_number") or "").startswith("1978")]
+    if faltan:
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            for o, res in zip(faltan, ex.map(lambda o: _correo_estado(str(o["shipping_tracking_number"])), faltan)):
+                if res:
+                    seg[int(o["id"])] = res
     lista = [_fila_estado(o, seg) for o in orders]
     return jsonify({"ok": True, "mes": mes, "desde": desde.strftime("%Y-%m-%d"),
                     "actualizadoEn": ahora.strftime("%Y-%m-%dT%H:%M:%S-03:00"),
