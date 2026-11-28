@@ -758,7 +758,10 @@ def _fila_estado(o, seg):
     else:
         entrega = "domicilio"
     ss = o.get("shipping_status")
-    if ss == "delivered" or st == "DELIVERED":
+    nota = trk if (" " in trk.strip() or (trk and not re.search(r"\d", trk))) else None
+    if nota:
+        trk = ""
+    if ss == "delivered" or st == "DELIVERED" or (nota and re.search(r"entregad|retirad|retir[oó]", nota, re.I)):
         estado = "entregado"
     elif ss == "shipped" or st == "DISPATCHED":
         estado = "enviado"
@@ -777,7 +780,7 @@ def _fila_estado(o, seg):
         "pagado": o.get("paid_at") or o.get("created_at"), "enviado_at": o.get("shipped_at"),
         "entrega": entrega, "opcion": opcion, "estado": estado,
         "carrier": "correo" if trk.startswith("1978") else "andreani" if trk.startswith("36000") else (None if not trk else "otro"),
-        "tracking": trk or None,
+        "tracking": trk or None, "nota": nota,
         "seguimiento": s.get("estado"), "ultimo_evento": s.get("ultimo_evento"),
         "ultimo_evento_at": s.get("ultimo_evento_at"), "limite_retiro": s.get("limite_retiro"),
     }
@@ -896,6 +899,77 @@ def ventas_estados():
     return jsonify({"ok": True, "mes": mes, "desde": desde.strftime("%Y-%m-%d"),
                     "actualizadoEn": ahora.strftime("%Y-%m-%dT%H:%M:%S-03:00"),
                     "ultima_revision_correo": revision, "pedidos": lista})
+
+
+@app.route("/ventas/estados/<int:orden_id>")
+def ventas_estado_detalle(orden_id):
+    """Todo lo que se sabe de un pedido para ver qué pasó: fechas de empaquetado / despacho,
+    eventos de seguimiento que TN recibe del transporte (Envío Nube, e-pick…), historial del
+    Correo si es del Correo, productos, dirección y contacto."""
+    try:
+        r = requests.get(f"{BASE_URL}/orders/{orden_id}", headers=TN_HEADERS, timeout=30)
+        if r.status_code == 404:
+            return jsonify({"ok": False, "error": "No existe el pedido"}), 404
+        r.raise_for_status()
+        o = r.json()
+        fos = requests.get(f"{BASE_URL}/orders/{orden_id}/fulfillment-orders", headers=TN_HEADERS, timeout=30)
+        fos = fos.json() if fos.ok else []
+    except Exception as e:
+        print(f"[ERROR] TN detalle {orden_id}: {e}")
+        return jsonify({"ok": False, "error": "Error al conectar con TiendaNube"}), 502
+    hitos, eventos, links = {}, [], []
+    NOMBRE = {"PACKED": "empaquetado", "READY_FOR_PICKUP": "listo_retiro", "DISPATCHED": "despachado", "DELIVERED": "entregado"}
+    for fo in fos or []:
+        for h in fo.get("status_history") or []:
+            k = NOMBRE.get(h.get("to_status"))
+            if k and h.get("happened_at"):
+                hitos[k] = h["happened_at"]
+        ti = fo.get("tracking_info") or {}
+        if ti.get("url"):
+            links.append(ti["url"])
+        try:
+            te = requests.get(f"{BASE_URL}/orders/{orden_id}/fulfillment-orders/{fo['id']}/tracking-events",
+                              headers=TN_HEADERS, timeout=20)
+            for ev in (te.json() if te.ok else []):
+                desc = " ".join(str(ev.get("description") or "").split())
+                eventos.append({"at": ev.get("happened_at"), "estado": ev.get("status"), "texto": desc})
+        except Exception as e:
+            print(f"[WARN] tracking-events {orden_id}: {e}")
+    trk = str(o.get("shipping_tracking_number") or "")
+    correo = []
+    if trk.startswith("1978"):
+        try:
+            rr = requests.post(CORREO_URL, data={"action": "ecommerce", "id": trk},
+                               headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+            for f, planta, hist, est in RX_CORREO.findall(rr.content.decode("utf-8-sig", "replace")):
+                try:
+                    dt = datetime.strptime(f.strip(), "%d-%m-%Y %H:%M").replace(tzinfo=TZ_AR)
+                except ValueError:
+                    continue
+                correo.append({"at": dt.isoformat(), "estado": est.strip().capitalize(), "texto": " · ".join(x for x in (hist.strip(), planta.strip()) if x)})
+        except Exception as e:
+            print(f"[WARN] Correo detalle {trk}: {e}")
+    eventos.sort(key=lambda e: e["at"] or "", reverse=True)
+    correo.sort(key=lambda e: e["at"], reverse=True)
+    retiro = o.get("shipping_pickup_details") or {}
+    dire = retiro.get("address") or o.get("shipping_address") or {}
+    calle = " ".join(str(dire.get(k) or "").strip() for k in ("address", "number")).strip()
+    lugar = ", ".join(dict.fromkeys(x for x in (str(dire.get(k) or "").strip()
+                                                for k in ("locality", "city", "province")) if x))
+    cliente = o.get("customer") or {}
+    tel = o.get("contact_phone") or cliente.get("phone") or ""
+    return jsonify({"ok": True, "pedido": {
+        "id": o["id"], "numero": o.get("number"),
+        "nombre": (o.get("contact_name") or cliente.get("name") or "").strip(),
+        "telefono": tel, "whatsapp": whatsapp_ar(tel), "email": o.get("contact_email") or "",
+        "envio": (retiro.get("name") or o.get("shipping_option") or "").strip(),
+        "direccion": ", ".join(x for x in (calle, str(dire.get("floor") or "").strip(), lugar) if x),
+        "tracking": trk, "tracking_url": o.get("shipping_tracking_url") or (links[0] if links else ""),
+        "pagado": o.get("paid_at"), "hitos": hitos,
+        "productos": [f'{p.get("name")} ×{p.get("quantity")}' for p in o.get("products") or []],
+        "nota_clienta": o.get("note") or "", "nota_interna": o.get("owner_note") or "",
+        "eventos": eventos, "correo": correo,
+    }})
 
 
 @app.route("/ping")
