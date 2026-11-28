@@ -829,6 +829,35 @@ def _correo_estado(tracking):
     _correo_cache[tracking] = (time.time(), res)
     return res
 
+def _situacion(f):
+    return f"{f['estado']}|{f.get('seguimiento') or ''}"
+
+@app.route("/ventas/estados/<int:orden_id>/revisado", methods=["POST"])
+def ventas_estado_revisado(orden_id):
+    """Marca (o desmarca) un caso atípico como ya revisado. body: {revisado, situacion, numero, nota}"""
+    b = request.get_json(silent=True) or {}
+    conn = None
+    try:
+        conn = _db()
+        with conn, conn.cursor() as cur:
+            if b.get("revisado"):
+                sit = str(b.get("situacion") or "")[:80]
+                if not sit:
+                    return jsonify({"ok": False, "error": "falta situacion"}), 400
+                cur.execute("""INSERT INTO pedidos_revisados (orden_id, numero, situacion, nota, revisado_en)
+                               VALUES (%s, %s, %s, %s, now())
+                               ON CONFLICT (orden_id) DO UPDATE SET situacion = excluded.situacion,
+                                 nota = excluded.nota, numero = excluded.numero, revisado_en = now()""",
+                            (orden_id, b.get("numero"), sit, (str(b.get("nota") or "").strip()[:300] or None)))
+            else:
+                cur.execute("DELETE FROM pedidos_revisados WHERE orden_id = %s", (orden_id,))
+    except Exception as e:
+        print(f"[ERROR] pedidos_revisados {orden_id}: {e}")
+        return jsonify({"ok": False, "error": "No se pudo guardar"}), 500
+    finally:
+        if conn: conn.close()
+    return jsonify({"ok": True})
+
 @app.route("/ventas/estados")
 def ventas_estados():
     """Pedidos pagados desde el 1º del mes pedido (?mes=YYYY-MM, por defecto el actual) o de los
@@ -868,7 +897,7 @@ def ventas_estados():
             break
         pag += 4
     orders = [o for o in orders if o.get("status") != "cancelled"]
-    seg, revision = {}, None
+    seg, revision, revisados = {}, None, {}
     if DATABASE_URL and orders:
         conn = None
         try:
@@ -883,6 +912,10 @@ def ventas_estados():
                 cur.execute("SELECT valor FROM envios_config WHERE clave = 'ultima_revision'")
                 fila = cur.fetchone()
                 revision = fila[0] if fila else None
+                cur.execute("SELECT orden_id, situacion, nota, revisado_en FROM pedidos_revisados WHERE orden_id = ANY(%s)",
+                            ([int(o["id"]) for o in orders],))
+                for oid, sit, nota, en in cur.fetchall():
+                    revisados[oid] = {"situacion": sit, "nota": nota, "en": en.isoformat() if en else None}
         except Exception as e:
             print(f"[WARN] envios_seguimiento: {e}")
         finally:
@@ -896,6 +929,10 @@ def ventas_estados():
                 if res:
                     seg[int(o["id"])] = res
     lista = [_fila_estado(o, seg) for o in orders]
+    for f in lista:
+        rv = revisados.get(int(f["id"]))
+        # Vale mientras el pedido siga igual que cuando se marcó; si cambió, vuelve a aparecer
+        f["revisado"] = rv if rv and rv["situacion"] == _situacion(f) else None
     return jsonify({"ok": True, "mes": mes, "desde": desde.strftime("%Y-%m-%d"),
                     "actualizadoEn": ahora.strftime("%Y-%m-%dT%H:%M:%S-03:00"),
                     "ultima_revision_correo": revision, "pedidos": lista})
