@@ -380,6 +380,14 @@ def ventas():
     ayer_data = acum[ayer_str]
     pend_hoy, pend_ayer, _ = calcular_pendientes(orders_tn)  # pend_mes acá sería incompleto
 
+    # Ventas del mes = lo guardado hasta ayer + hoy (None si todavía no hay base de hoy)
+    mes = None
+    if _mes_base["hoy"] == hoy_str:
+        mes = {"mes": _mes_base["mes"], "total": round(_mes_base["total"] + hoy_data["total"], 2),
+               "cantidad": _mes_base["cantidad"] + hoy_data["cantidad"]}
+    if _mes_base["hoy"] != hoy_str or time.time() - _mes_base["ts"] > 600:
+        threading.Thread(target=_refrescar_mes_base, daemon=True).start()
+
     variacion = None
     if ayer_data["total"] > 0:
         variacion = round((hoy_data["total"] - ayer_data["total"]) / ayer_data["total"] * 100, 1)
@@ -392,6 +400,7 @@ def ventas():
         "pendientes_hoy":  {"total": round(pend_hoy["total"],  2), "cantidad": pend_hoy["cantidad"]},
         "pendientes_ayer": {"total": round(pend_ayer["total"], 2), "cantidad": pend_ayer["cantidad"]},
         "variacion": variacion,
+        "mes": mes,
     })
 
 
@@ -408,15 +417,43 @@ def ventas_mes():
         return jsonify({"ok": False, "error": "Error al conectar con TiendaNube"}), 502
 
     _, _, pend_mes = calcular_pendientes(orders_tn)
-    mes_prefix = datetime.now(TZ_AR).strftime("%Y-%m")
-    mes = {"total": 0.0, "cantidad": 0}
-    for o in orders_tn:   # mismo criterio que hoy/ayer: pagados o autorizados, por fecha de creación
+    mes = _guardar_mes_base(orders_tn)
+    return jsonify({"ok": True, "pendientes_mes": {"cantidad": pend_mes["cantidad"]}, "mes": mes})
+
+
+# Ventas del mes rápidas: la suma del mes HASTA AYER queda en memoria (la recalcula cada
+# /ventas/mes, o /ventas en background si tiene más de 10 min) y /ventas le suma lo de hoy,
+# que ya trae. Así "Ventas del mes" llega junto con "Ventas de hoy" (~1 s, no ~2,5 s).
+_mes_base = {"hoy": None, "mes": None, "total": 0.0, "cantidad": 0, "ts": 0.0}
+_mes_base_lock = threading.Lock()
+
+def _guardar_mes_base(orders_tn):
+    """Mes completo (pagados o autorizados, por fecha de creación, mismo criterio que hoy/ayer);
+    guarda aparte lo de antes de hoy."""
+    ahora = datetime.now(TZ_AR)
+    mes_prefix, hoy_str = ahora.strftime("%Y-%m"), ahora.strftime("%Y-%m-%d")
+    tot = {"total": 0.0, "cantidad": 0}
+    base = {"total": 0.0, "cantidad": 0}
+    for o in orders_tn:
         if o.get("payment_status") not in ("paid", "authorized"): continue
-        if not (dia_ar(o.get("created_at", "")) or "").startswith(mes_prefix): continue
-        mes["total"] += safe_float(o.get("total"))
-        mes["cantidad"] += 1
-    return jsonify({"ok": True, "pendientes_mes": {"cantidad": pend_mes["cantidad"]},
-                    "mes": {"mes": mes_prefix, "total": round(mes["total"], 2), "cantidad": mes["cantidad"]}})
+        dia = dia_ar(o.get("created_at", "")) or ""
+        if not dia.startswith(mes_prefix): continue
+        v = safe_float(o.get("total"))
+        tot["total"] += v; tot["cantidad"] += 1
+        if dia != hoy_str:
+            base["total"] += v; base["cantidad"] += 1
+    _mes_base.update(hoy=hoy_str, mes=mes_prefix, total=base["total"], cantidad=base["cantidad"], ts=time.time())
+    return {"mes": mes_prefix, "total": round(tot["total"], 2), "cantidad": tot["cantidad"]}
+
+def _refrescar_mes_base():
+    if not _mes_base_lock.acquire(blocking=False):
+        return   # ya hay uno calculando
+    try:
+        orders_tn, tn_error = get_orders_resumen_tn(dias=datetime.now(TZ_AR).day - 1)
+        if not tn_error:
+            _guardar_mes_base(orders_tn)
+    finally:
+        _mes_base_lock.release()
 
 
 @app.route("/ventas/empaquetar")
@@ -1093,6 +1130,7 @@ def _horario_loop():
 # Solo en Railway (no al importar app.py para probar local). Gunicorn corre 1 worker.
 if os.environ.get("RAILWAY_ENVIRONMENT"):
     threading.Thread(target=_horario_loop, daemon=True).start()
+    threading.Thread(target=_refrescar_mes_base, daemon=True).start()  # "Ventas del mes" lista desde el arranque
 
 
 if __name__ == "__main__":
