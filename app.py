@@ -3,7 +3,9 @@ Hechizo Bijou - Servicio de Ventas v3
 - GET /ventas     → rápido: devuelve hoy/ayer con una consulta liviana a Tiendanube y,
                      en background, upsertea los últimos días a Supabase
                      (tabla 'ventas'/'ventas_detalle'). Sin pendientes_mes (ver /ventas/mes).
-- GET /ventas/mes → lento: trae todo el mes de Tiendanube y devuelve pendientes_mes.
+- GET /ventas/mes → lento (~2 s): trae todo el mes de Tiendanube y devuelve pendientes_mes
+                     y las ventas del mes (pagados/autorizados, como hoy/ayer).
+- GET /ventas/empaquetar → ~1 s: cuántos pedidos hay por empaquetar.
                      Pensado para llamarse en paralelo con /ventas, sin bloquearlo.
 - GET /pedido/<numero> → un pedido por su número (pantalla "Pedido devuelto" de la app)
 - GET /ping    → health check
@@ -406,7 +408,28 @@ def ventas_mes():
         return jsonify({"ok": False, "error": "Error al conectar con TiendaNube"}), 502
 
     _, _, pend_mes = calcular_pendientes(orders_tn)
-    return jsonify({"ok": True, "pendientes_mes": {"cantidad": pend_mes["cantidad"]}})
+    mes_prefix = datetime.now(TZ_AR).strftime("%Y-%m")
+    mes = {"total": 0.0, "cantidad": 0}
+    for o in orders_tn:   # mismo criterio que hoy/ayer: pagados o autorizados, por fecha de creación
+        if o.get("payment_status") not in ("paid", "authorized"): continue
+        if not (dia_ar(o.get("created_at", "")) or "").startswith(mes_prefix): continue
+        mes["total"] += safe_float(o.get("total"))
+        mes["cantidad"] += 1
+    return jsonify({"ok": True, "pendientes_mes": {"cantidad": pend_mes["cantidad"]},
+                    "mes": {"mes": mes_prefix, "total": round(mes["total"], 2), "cantidad": mes["cantidad"]}})
+
+
+@app.route("/ventas/empaquetar")
+def ventas_empaquetar():
+    """Cantidad de pedidos por empaquetar, igual que el filtro de Tiendanube: pagados,
+    abiertos y sin empaquetar (~1 s). Aparte de /ventas/mes para no esperarlo."""
+    if not STORE_ID or not ACCESS_TOKEN:
+        return jsonify({"ok": False, "error": "Credenciales TN no configuradas"}), 500
+    emp = _tn_ordenes({"payment_status": "paid", "status": "open",
+                       "shipping_status": "unpacked", "fields": "id"})
+    if emp is None:
+        return jsonify({"ok": False, "error": "Error al conectar con TiendaNube"}), 502
+    return jsonify({"ok": True, "por_empaquetar": len(emp)})
 
 
 # ── Pendientes de pago (pantalla para reclamarlos por WhatsApp) ──────────────
