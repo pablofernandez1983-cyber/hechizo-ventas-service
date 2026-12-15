@@ -4,7 +4,7 @@ API Flask que devuelve las ventas de hoy/ayer de Tiendanube en tiempo real para 
 
 ## Stack
 
-- Flask, Gunicorn (puerto 5000, 1 worker con `--threads 8`: la app pide /ventas, /ventas/mes y /ventas/empaquetar a la vez)
+- Flask, Gunicorn (1 worker con `--threads 8`: la app pide /ventas, /ventas/mes y /ventas/empaquetar a la vez). OJO: Railway usa su propio startCommand e ignora el Procfile; las opciones reales están en la variable `GUNICORN_CMD_ARGS` (`--timeout 120 --threads 8`)
 - Tiendanube API
 - Supabase (Postgres, `DATABASE_URL`)
 - Deploy: Railway (proyecto `hechizo-ventas-tn`), **siempre prendido** (`sleepApplication=false`) para que "ventas de hoy" cargue al instante
