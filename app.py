@@ -543,13 +543,13 @@ def feriados_ar():
 
 def _tn_ordenes(params):
     """Todas las páginas de /orders con esos filtros; None si TN falla. TN responde 404
-    cuando la página pedida ya no tiene resultados."""
+    cuando no hay resultados (también en la página 1: nada por empaquetar, sin pendientes)."""
     orders, page = [], 1
     while True:
         try:
             r = requests.get(f"{BASE_URL}/orders", headers=TN_HEADERS,
                              params={**params, "page": page, "per_page": 200}, timeout=30)
-            if r.status_code == 404 and page > 1:
+            if r.status_code == 404:
                 break
             r.raise_for_status()
             batch = r.json()
