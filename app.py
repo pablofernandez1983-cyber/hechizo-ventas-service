@@ -269,6 +269,7 @@ def get_orders_resumen_tn(dias=1):
             r = requests.get(f"{BASE_URL}/orders", headers=TN_HEADERS,
                              params={"page": page, "per_page": 200, "created_at_min": desde,
                                      "fields": CAMPOS_RESUMEN}, timeout=20)
+            if r.status_code == 404: break   # así responde TN cuando no hay pedidos (ej. día 1 sin ventas)
             r.raise_for_status()
             batch = r.json()
         except Exception as e:
